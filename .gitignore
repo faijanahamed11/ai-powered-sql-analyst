@@ -1,0 +1,17 @@
+# Environment variables
+.env
+.env.*
+
+!.env.example
+.env.example
+
+# Python
+venv/
+__pycache__/
+.pytest_cache
+*.pyc
+
+# IDE
+.vscode/
+Screenshots
+data/
