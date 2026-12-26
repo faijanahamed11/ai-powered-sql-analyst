@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Depends, Request, HTTPException
+from fastapi import FastAPI, Depends, Request, HTTPException, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import text
@@ -13,10 +13,14 @@ from app.services.query_executor import execute_sql
 from app.services.sql_validator import SQLValidationError
 from app.database import get_db
 
+from app.workspace.session import get_or_create_workspace
+from app.workspace.routes import router as workspace_router
+
 
 app = FastAPI(
     title="AI SQL Data Analyst Assistant"
 )
+app.include_router(workspace_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173"],
@@ -100,3 +104,17 @@ async def database_exception_handler(
             "detail": "Database connection unavailable"
         }
     )
+
+@app.post("/workspace")
+def create_or_restore_workspace(
+    request: Request,
+    response: Response,
+):
+    workspace_id = get_or_create_workspace(request, response)
+
+    return {
+        "message": "Workspace is ready",
+        "workspace_id": workspace_id,
+        "status": "active",
+        "expires_in_hours": 24,
+    }

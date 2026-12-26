@@ -1,3 +1,4 @@
+
 from app.services.schema_inspector import (
     get_table_names,
     get_table_columns,
@@ -7,18 +8,22 @@ from app.services.schema_inspector import (
 )
 
 
+EXPECTED_TABLES = {
+    "customers",
+    "sellers",
+    "products",
+    "orders",
+    "order_items",
+    "order_payments",
+    "order_reviews",
+    "category_translation",
+}
+
+
 def test_table_names():
     tables = get_table_names()
 
-    expected_tables = {
-        "customers",
-        "categories",
-        "products",
-        "orders",
-        "order_items",
-    }
-
-    assert set(tables) == expected_tables
+    assert set(tables) == EXPECTED_TABLES
 
 
 def test_customer_columns():
@@ -26,13 +31,15 @@ def test_customer_columns():
     column_names = {column["name"] for column in columns}
 
     assert "customer_id" in column_names
-    assert "email" in column_names
-    assert "registration_date" in column_names
+    assert "customer_unique_id" in column_names
+    assert "customer_city" in column_names
+    assert "customer_state" in column_names
 
 
 def test_primary_keys():
     assert get_primary_keys("customers") == ["customer_id"]
     assert get_primary_keys("orders") == ["order_id"]
+    assert get_primary_keys("products") == ["product_id"]
 
 
 def test_foreign_keys():
@@ -48,7 +55,10 @@ def test_foreign_keys():
 def test_complete_schema():
     schema = get_complete_schema()
 
-    assert schema["database"] == "ecommerce_analytics"
-    assert len(schema["tables"]) == 5
+    assert schema["database"] == "postgres"
+    assert len(schema["tables"]) == 8
+
     assert "customers" in schema["tables"]
     assert "orders" in schema["tables"]
+    assert "products" in schema["tables"]
+    assert "order_items" in schema["tables"]

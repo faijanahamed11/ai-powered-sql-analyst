@@ -5,6 +5,7 @@ from sqlalchemy.exc import SQLAlchemyError
 class Settings(BaseSettings):
     DATABASE_URL: str
     READONLY_DATABASE_URL: str
+    WORKSPACE_QUERY_DATABASE_URL: str | None = None
     GEMINI_API_KEY: str | None = None
     GEMINI_MODEL: str = "gemini-3.5-flash-lite"
 
