@@ -6,7 +6,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://<your-render-service>.onrender.com/:path*"
+      "destination": "https://ai-powered-sql-analyst-nj7e.onrender.com/:path*"
     },
     {
       "source": "/:path*",
