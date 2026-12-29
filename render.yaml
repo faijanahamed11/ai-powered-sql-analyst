@@ -1,0 +1,51 @@
+# Render Blueprint: FastAPI web service + hourly expired-workspace cleanup.
+# Before deploying, replace the CORS_ORIGINS placeholder with your real Vercel
+# origin, and provide the sync:false secrets in the Render dashboard.
+services:
+  - type: web
+    name: ai-sql-analyst-api
+    runtime: python
+    rootDir: backend
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "uvicorn app.main:app --host 0.0.0.0 --port $PORT"
+    healthCheckPath: /health/db
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      # Replace with your real Vercel domain before deploying the Blueprint.
+      - key: CORS_ORIGINS
+        value: "https://<your-vercel-domain>.vercel.app"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: "lax"
+      - key: LOG_LEVEL
+        value: "INFO"
+      - key: DATABASE_URL
+        sync: false
+      - key: READONLY_DATABASE_URL
+        sync: false
+      - key: WORKSPACE_QUERY_DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+
+  # Render Cron Jobs are defined as services with type: cron.
+  - type: cron
+    name: ai-sql-analyst-workspace-cleanup
+    runtime: python
+    rootDir: backend
+    schedule: "0 * * * *"
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "python -m app.workspace.cleanup"
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      # app.database.Settings validates both URLs at import time, so the cron
+      # job needs READONLY_DATABASE_URL even though cleanup uses only DATABASE_URL.
+      - key: DATABASE_URL
+        sync: false
+      - key: READONLY_DATABASE_URL
+        sync: false
+      - key: LOG_LEVEL
+        value: "INFO"

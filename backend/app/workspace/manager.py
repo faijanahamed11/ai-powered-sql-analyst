@@ -1,10 +1,16 @@
 
 import json
 import re
+import uuid
 
 from sqlalchemy import text
 
 from app.database import engine
+from app.workspace.roles import acquire_workspace_locks, to_uuid
+
+
+MAX_FILES_PER_WORKSPACE = 10
+MAX_TOTAL_BYTES_PER_WORKSPACE = 50 * 1024 * 1024  # 50 MB
 
 
 def validate_identifier(value: str) -> str:
@@ -13,6 +19,84 @@ def validate_identifier(value: str) -> str:
         raise ValueError("Invalid database identifier")
 
     return value
+
+
+def lock_active_workspace(connection, workspace_id: str | uuid.UUID) -> None:
+    """
+    Take a workspace-scoped advisory lock and row lock on an active workspace.
+
+    Serializes uploads, quota checks, registration, and cleanup for one
+    workspace without blocking unrelated workspaces.
+    """
+
+    workspace_uuid = to_uuid(workspace_id)
+
+    acquire_workspace_locks(connection, workspace_uuid)
+
+    active = connection.execute(
+        text("""
+            SELECT 1
+            FROM app_private.csv_workspaces
+            WHERE workspace_id = :workspace_id
+              AND is_active = TRUE
+              AND expires_at > NOW()
+            FOR UPDATE
+        """),
+        {"workspace_id": workspace_uuid},
+    ).scalar()
+
+    if not active:
+        raise ValueError("Workspace not found or expired")
+
+
+def get_workspace_usage(
+    connection,
+    workspace_id: str | uuid.UUID,
+) -> dict:
+    """Return current dataset count and total uploaded bytes for a workspace."""
+
+    row = connection.execute(
+        text("""
+            SELECT
+                COUNT(*) AS file_count,
+                COALESCE(SUM(file_size_bytes), 0) AS total_bytes
+            FROM app_private.csv_datasets
+            WHERE workspace_id = CAST(:workspace_id AS UUID)
+        """),
+        {"workspace_id": str(to_uuid(workspace_id))},
+    ).mappings().one()
+
+    return {
+        "file_count": int(row["file_count"]),
+        "total_bytes": int(row["total_bytes"]),
+    }
+
+
+def check_upload_quotas(
+    connection,
+    workspace_id: str | uuid.UUID,
+    file_size_bytes: int,
+) -> dict:
+    """
+    Verify workspace upload quotas under the workspace lock. Raises ValueError
+    with a user-facing message when a limit would be exceeded.
+    """
+
+    usage = get_workspace_usage(connection, workspace_id)
+
+    if usage["file_count"] >= MAX_FILES_PER_WORKSPACE:
+        raise ValueError(
+            f"Maximum {MAX_FILES_PER_WORKSPACE} CSV files per workspace reached. "
+            "Clear your workspace to upload more files."
+        )
+
+    if usage["total_bytes"] + file_size_bytes > MAX_TOTAL_BYTES_PER_WORKSPACE:
+        raise ValueError(
+            "Upload would exceed the 50 MB workspace storage limit. "
+            "Clear your workspace to free space."
+        )
+
+    return usage
 
 
 def register_dataset(
@@ -92,6 +176,7 @@ def get_workspace_datasets(workspace_id: str) -> list:
                     table_name,
                     columns_metadata,
                     row_count,
+                    file_size_bytes,
                     created_at
                 FROM app_private.csv_datasets
                 WHERE workspace_id = CAST(:workspace_id AS UUID)
@@ -126,6 +211,7 @@ def get_dataset(
                     table_name,
                     columns_metadata,
                     row_count,
+                    file_size_bytes,
                     created_at
                 FROM app_private.csv_datasets
                 WHERE dataset_id = CAST(:dataset_id AS UUID)

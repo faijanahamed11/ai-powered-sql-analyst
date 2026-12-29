@@ -54,6 +54,7 @@ def execute_workspace_sql(
             ]
 
             return {
+                "generated_sql": safe_sql,
                 "columns": columns,
                 "rows": rows,
                 "row_count": len(rows),

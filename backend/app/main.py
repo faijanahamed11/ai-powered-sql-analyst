@@ -1,6 +1,9 @@
+import logging
+import os
+
 from fastapi import FastAPI, Depends, Request, HTTPException, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
@@ -17,21 +20,37 @@ from app.workspace.session import get_or_create_workspace
 from app.workspace.routes import router as workspace_router
 
 
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+
+def _cors_origins() -> list[str]:
+    configured = os.getenv("CORS_ORIGINS", "http://localhost:5173")
+    return [
+        origin.strip().rstrip("/")
+        for origin in configured.split(",")
+        if origin.strip()
+    ]
+
+
 app = FastAPI(
     title="AI SQL Data Analyst Assistant"
 )
 app.include_router(workspace_router)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=_cors_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type"],
 )
 
 
 class AskRequest(BaseModel):
-    question: str
+    question: str = Field(min_length=1, max_length=1000)
 
 
 @app.get("/")
@@ -96,7 +115,7 @@ async def database_exception_handler(
     request: Request,
     exc: SQLAlchemyError
 ):
-    print("DATABASE ERROR:", repr(exc))
+    logger.exception("Database error while handling %s %s", request.method, request.url.path)
 
     return JSONResponse(
         status_code=503,

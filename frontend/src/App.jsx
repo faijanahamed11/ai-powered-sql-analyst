@@ -10,6 +10,8 @@ import {
   BarChart3,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
+import CsvWorkspace from "./CsvWorkspace.jsx";
+import { apiUrl } from "./apiConfig.js";
 import {
   ResponsiveContainer,
   BarChart,
@@ -32,6 +34,7 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [currentPage, setCurrentPage] = useState(1);
+  const [mode, setMode] = useState("olist");
 
   const rowsPerPage = 20;
 
@@ -133,7 +136,7 @@ function App() {
     setResult(null);
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/ask", {
+      const response = await fetch(apiUrl("/ask"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -171,7 +174,30 @@ function App() {
             </p>
           </div>
 
-          <div className="ml-auto flex items-center gap-2 text-sm text-green-400">
+          <div className="ml-auto flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-900 p-1 text-sm">
+            <button
+              onClick={() => setMode("olist")}
+              className={`rounded-lg px-3 py-1.5 transition ${
+                mode === "olist"
+                  ? "bg-blue-600 text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Olist Dashboard
+            </button>
+            <button
+              onClick={() => setMode("workspace")}
+              className={`rounded-lg px-3 py-1.5 transition ${
+                mode === "workspace"
+                  ? "bg-blue-600 text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              CSV Workspace
+            </button>
+          </div>
+
+          <div className="ml-4 flex items-center gap-2 text-sm text-green-400">
             <span className="h-2 w-2 rounded-full bg-green-400" />
             AI Analyst
           </div>
@@ -179,6 +205,8 @@ function App() {
       </header>
 
       <main className="mx-auto max-w-6xl px-6 py-12">
+        {mode === "olist" ? (
+        <>
         <div className="mb-10 text-center">
           <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-blue-500/30 bg-blue-500/10 px-4 py-2 text-sm text-blue-300">
             <Sparkles size={16} />
@@ -514,6 +542,10 @@ function App() {
               </pre>
             </section>
           </div>
+        )}
+        </>
+        ) : (
+          <CsvWorkspace />
         )}
       </main>
     </div>

@@ -143,19 +143,39 @@ def _assert_login_role_safe(connection: Connection) -> None:
         raise RuntimeError("Workspace query login role has privileged memberships")
 
 
+def acquire_workspace_locks(
+    connection: Connection,
+    workspace_id: str | uuid.UUID,
+) -> str:
+    """
+    Acquire workspace and role advisory locks in one canonical order:
+    workspace scope first, then role scope. Every upload, role creation,
+    manual clear, and cleanup path uses this helper so concurrent operations
+    cannot deadlock on inverted lock order.
+    """
+
+    workspace_uuid = to_uuid(workspace_id)
+    role = workspace_role_name(workspace_uuid)
+
+    connection.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:ws))"),
+        {"ws": str(workspace_uuid)},
+    )
+    connection.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:role))"),
+        {"role": role},
+    )
+
+    return role
+
+
 def create_workspace_role_on_connection(
     connection: Connection,
     workspace_id: str | uuid.UUID,
 ) -> str:
     """Create the NOLOGIN role for a workspace and grant it to the login role."""
 
-    role = workspace_role_name(workspace_id)
-
-    # Serialize concurrent creation for the same workspace role.
-    connection.execute(
-        text("SELECT pg_advisory_xact_lock(hashtext(:role))"),
-        {"role": role},
-    )
+    role = acquire_workspace_locks(connection, workspace_id)
 
     _assert_login_role_safe(connection)
 
@@ -333,16 +353,18 @@ def assert_workspace_role_membership(workspace_id: str | uuid.UUID) -> str:
 def revoke_workspace_role_on_connection(
     connection: Connection,
     workspace_id: str | uuid.UUID,
+    schema_dropped: bool = False,
 ) -> None:
-    """Revoke all workspace grants and membership, then drop the role."""
+    """
+    Revoke all workspace grants and membership, then drop the role.
 
-    role = workspace_role_name(workspace_id)
+    ``schema_dropped`` should be True when the workspace schema has already
+    been dropped in the same transaction, so revokes do not attempt to touch
+    a non-existent schema.
+    """
+
+    role = acquire_workspace_locks(connection, workspace_id)
     schema = workspace_schema_name(workspace_id)
-
-    connection.execute(
-        text("SELECT pg_advisory_xact_lock(hashtext(:role))"),
-        {"role": role},
-    )
 
     role_exists = connection.execute(
         text("SELECT 1 FROM pg_roles WHERE rolname = :role"),
@@ -352,29 +374,32 @@ def revoke_workspace_role_on_connection(
     if not role_exists:
         return
 
-    schema_exists = connection.execute(
-        text("""
-            SELECT 1
-            FROM information_schema.schemata
-            WHERE schema_name = :schema_name
-        """),
-        {"schema_name": schema},
-    ).scalar()
-
-    quoted_schema = quote_identifier(schema)
     quoted_role = quote_identifier(role)
     quoted_login = quote_identifier(WORKSPACE_QUERY_LOGIN_ROLE)
 
-    if schema_exists:
-        connection.execute(
-            text(
-                f"REVOKE ALL ON ALL TABLES IN SCHEMA {quoted_schema} "
-                f"FROM {quoted_role}"
+    if not schema_dropped:
+        schema_exists = connection.execute(
+            text("""
+                SELECT 1
+                FROM information_schema.schemata
+                WHERE schema_name = :schema_name
+            """),
+            {"schema_name": schema},
+        ).scalar()
+
+        if schema_exists:
+            quoted_schema = quote_identifier(schema)
+            connection.execute(
+                text(
+                    f"REVOKE ALL ON ALL TABLES IN SCHEMA {quoted_schema} "
+                    f"FROM {quoted_role}"
+                )
             )
-        )
-        connection.execute(
-            text(f"REVOKE ALL ON SCHEMA {quoted_schema} FROM {quoted_role}")
-        )
+            connection.execute(
+                text(
+                    f"REVOKE ALL ON SCHEMA {quoted_schema} FROM {quoted_role}"
+                )
+            )
 
     connection.execute(
         text(f"REVOKE {quoted_role} FROM {quoted_login}")

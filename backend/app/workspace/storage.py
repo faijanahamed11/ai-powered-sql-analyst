@@ -6,8 +6,13 @@ from pathlib import Path
 
 import pandas as pd
 from sqlalchemy import text
+from sqlalchemy.engine import Connection
 
 from app.database import engine
+from app.workspace.manager import (
+    check_upload_quotas,
+    lock_active_workspace,
+)
 from app.workspace.roles import grant_dataset_access_on_connection
 
 
@@ -60,16 +65,19 @@ def store_csv_dataset(
     original_filename: str,
     dataframe: pd.DataFrame,
     columns_metadata: list,
+    file_size_bytes: int | None = None,
+    connection: Connection | None = None,
 ) -> dict:
     """
     Create an isolated workspace schema, create a table,
     insert CSV records and register the dataset.
+
+    When ``connection`` is provided, all work runs inside that existing
+    transaction (used by the upload endpoint for atomic quota checks and
+    rollback on failure).
     """
 
-    try:
-        workspace_uuid = uuid.UUID(workspace_id)
-    except ValueError:
-        raise ValueError("Invalid workspace ID")
+    workspace_uuid = uuid.UUID(workspace_id)
 
     if dataframe.empty:
         raise ValueError("Cannot store an empty dataset")
@@ -138,41 +146,40 @@ def store_csv_dataset(
             for i, value in enumerate(row)
         })
 
-    with engine.begin() as connection:
-
-        # Confirm workspace is still active.
-        workspace_exists = connection.execute(
-            text("""
-                SELECT 1
-                FROM app_private.csv_workspaces
-                WHERE workspace_id = :workspace_id
-                  AND is_active = TRUE
-                  AND expires_at > NOW()
-            """),
-            {"workspace_id": workspace_uuid},
-        ).scalar_one_or_none()
-
-        if not workspace_exists:
-            raise ValueError("Workspace not found or expired")
+    def _store(conn: Connection) -> dict:
+        # Serialize with cleanup and other uploads for this workspace.
+        lock_active_workspace(conn, workspace_uuid)
+        check_upload_quotas(
+            conn,
+            workspace_uuid,
+            int(file_size_bytes or 0),
+        )
 
         # Create workspace-specific schema.
-        connection.execute(
+        conn.execute(
             text(f"CREATE SCHEMA IF NOT EXISTS {quoted_schema}")
         )
 
         # Create the CSV table.
-        connection.execute(text(create_table_sql))
+        conn.execute(text(create_table_sql))
 
-        
         # Insert CSV records in batches.
         batch_size = 1000
 
         for start in range(0, len(records), batch_size):
             batch = records[start:start + batch_size]
-            connection.execute(insert_sql, batch)
+            conn.execute(insert_sql, batch)
 
-        # Register the dataset.
-        dataset = connection.execute(
+        # Scope the workspace NOLOGIN role to its own schema and table.
+        grant_dataset_access_on_connection(
+            conn,
+            workspace_uuid,
+            schema_name,
+            table_name,
+        )
+
+        # Register the dataset only after table + grants succeed.
+        dataset = conn.execute(
             text("""
                 INSERT INTO app_private.csv_datasets (
                     workspace_id,
@@ -180,7 +187,8 @@ def store_csv_dataset(
                     schema_name,
                     table_name,
                     columns_metadata,
-                    row_count
+                    row_count,
+                    file_size_bytes
                 )
                 VALUES (
                     :workspace_id,
@@ -188,7 +196,8 @@ def store_csv_dataset(
                     :schema_name,
                     :table_name,
                     CAST(:columns_metadata AS JSONB),
-                    :row_count
+                    :row_count,
+                    :file_size_bytes
                 )
                 RETURNING dataset_id
             """),
@@ -199,23 +208,22 @@ def store_csv_dataset(
                 "table_name": table_name,
                 "columns_metadata": json.dumps(columns_metadata),
                 "row_count": len(dataframe),
+                "file_size_bytes": int(file_size_bytes or 0),
             },
         ).mappings().one()
 
-        # Scope the workspace NOLOGIN role to its own schema and table.
-        grant_dataset_access_on_connection(
-            connection,
-            workspace_uuid,
-            schema_name,
-            table_name,
-        )
+        return {
+            "dataset_id": str(dataset["dataset_id"]),
+            "workspace_id": str(workspace_uuid),
+            "filename": original_filename,
+            "schema_name": schema_name,
+            "table_name": table_name,
+            "row_count": len(dataframe),
+            "columns_metadata": columns_metadata,
+        }
 
-    return {
-        "dataset_id": str(dataset["dataset_id"]),
-        "workspace_id": str(workspace_uuid),
-        "filename": original_filename,
-        "schema_name": schema_name,
-        "table_name": table_name,
-        "row_count": len(dataframe),
-        "columns_metadata": columns_metadata,
-    }
+    if connection is not None:
+        return _store(connection)
+
+    with engine.begin() as own_connection:
+        return _store(own_connection)

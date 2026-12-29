@@ -175,6 +175,11 @@ def test_workspace_a_can_query_own_uploaded_csv(
         "truncated",
         "explanation",
     }
+    assert body["generated_sql"].upper().startswith("SELECT")
+    assert '"csv_workspace"."sales"' in body["generated_sql"]
+    assert dataset["schema_name"] not in str(body)
+    assert dataset["table_name"] not in str(body)
+    assert ws_a not in str(body)
     assert body["columns"] == ["customer_id", "amount"]
     assert body["rows"] == [
         {"customer_id": 102, "amount": 120.0},
@@ -575,6 +580,39 @@ def test_workspace_query_error_is_user_friendly(workspace_factory, monkeypatch):
         execute_workspace_sql(sql, ws_a, schema["allowlist"])
 
 
+def test_workspace_datasets_endpoint_lists_only_current_workspace(
+    client,
+    workspace_factory,
+):
+    create, upload, expire_workspace = workspace_factory
+    ws_a, token_a = create()
+    ws_b, _ = create()
+
+    upload(ws_a, "sales.csv", "id,amount\n1,42\n")
+    upload(ws_b, "secret.csv", "id,secret\n9,hidden\n")
+
+    client.cookies.set(COOKIE_NAME, token_a)
+    response = client.get("/workspace/datasets")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert "workspace_id" not in body
+    assert len(body["datasets"]) == 1
+    assert body["datasets"][0]["filename"] == "sales.csv"
+    assert body["datasets"][0]["row_count"] == 1
+    assert {c["name"] for c in body["datasets"][0]["columns"]} == {
+        "id",
+        "amount",
+    }
+    assert "schema_name" not in body["datasets"][0]
+    assert "table_name" not in body["datasets"][0]
+
+    expire_workspace(ws_a)
+    expired_response = client.get("/workspace/datasets")
+    assert expired_response.status_code == 400
+    assert "missing or expired" in expired_response.json()["detail"].lower()
+
+
 def test_existing_olist_functionality_remains_intact(client):
     home = client.get("/")
     assert home.status_code == 200
@@ -587,3 +625,132 @@ def test_existing_olist_functionality_remains_intact(client):
     paths = set(app.openapi()["paths"])
     assert "/ask" in paths
     assert "/workspace/ask" in paths
+
+
+def test_generated_sql_uses_validated_query_with_sanitized_identifiers(
+    client,
+    workspace_factory,
+    monkeypatch,
+):
+    create, upload, _ = workspace_factory
+    ws, token = create()
+    dataset = upload(
+        ws,
+        "Sales Report (2024).csv",
+        "region,amount\nNorth,10\nSouth,20\n",
+    )
+
+    raw_sql = (
+        f"SELECT \"{dataset['schema_name']}\".\"{dataset['table_name']}\".\"region\", "
+        f"SUM(\"{dataset['schema_name']}\".\"{dataset['table_name']}\".\"amount\") "
+        f"AS total FROM \"{dataset['schema_name']}\".\"{dataset['table_name']}\" "
+        "GROUP BY \"region\" ORDER BY total DESC"
+    )
+    _mock_gemini(monkeypatch, raw_sql)
+
+    client.cookies.set(COOKIE_NAME, token)
+    response = client.post("/workspace/ask", json={"question": "Sales by region"})
+
+    assert response.status_code == 200
+    generated_sql = response.json()["generated_sql"]
+    assert '"csv_workspace"."sales_report_2024"' in generated_sql
+    assert "GROUP BY" in generated_sql
+    assert "ORDER BY total DESC" in generated_sql
+    assert dataset["schema_name"] not in generated_sql
+    assert dataset["table_name"] not in generated_sql
+    assert ws not in generated_sql
+    assert ws.replace("-", "") not in generated_sql
+    assert "ws_ro_" not in generated_sql
+    assert "ws_query_runner" not in generated_sql
+
+    # The returned SQL must be derived from the exact validated query.
+    from app.workspace.schema_inspector import get_workspace_schema
+    from app.workspace.sql_validator import (
+        build_table_display_names,
+        format_validated_sql_for_display,
+    )
+
+    schema = get_workspace_schema(ws)
+    validated_sql = validate_workspace_sql(raw_sql, schema["allowlist"])
+    expected = format_validated_sql_for_display(
+        validated_sql,
+        schema["allowlist"],
+        build_table_display_names(schema["tables"]),
+    )
+    assert generated_sql == expected
+
+
+def test_generated_sql_rejects_unvalidated_gemini_output(
+    client,
+    workspace_factory,
+    monkeypatch,
+):
+    create, upload, _ = workspace_factory
+    ws, token = create()
+    dataset = upload(ws, "sales.csv", "id,amount\n1,10\n")
+
+    _mock_gemini(monkeypatch, "DROP TABLE public.products")
+
+    client.cookies.set(COOKIE_NAME, token)
+    response = client.post("/workspace/ask", json={"question": "Delete products"})
+
+    assert response.status_code == 400
+    assert "generated_sql" not in response.json()
+    assert dataset["table_name"] not in str(response.json())
+
+
+def test_generated_sql_friendly_names_avoid_collisions(
+    client,
+    workspace_factory,
+    monkeypatch,
+):
+    create, upload, _ = workspace_factory
+    ws, token = create()
+    upload(ws, "sales.csv", "region,amount\nNorth,10\n")
+    upload(ws, "sales.csv", "region,quantity\nNorth,3\n")
+
+    from app.workspace.schema_inspector import get_workspace_schema
+    from app.workspace.sql_validator import (
+        build_table_display_names,
+        format_validated_sql_for_display,
+    )
+
+    schema = get_workspace_schema(ws)
+    names = build_table_display_names(schema["tables"])
+    assert set(names.values()) == {"sales", "sales_2"}
+
+    internal_tables = [
+        f'"{schema["schema_name"]}"."{table["table_name"]}"'
+        for table in schema["tables"]
+    ]
+    sql = (
+        f"SELECT region FROM {internal_tables[0]} "
+        f"UNION ALL SELECT region FROM {internal_tables[1]}"
+    )
+    validated = validate_workspace_sql(sql, schema["allowlist"])
+    display_sql = format_validated_sql_for_display(
+        validated,
+        schema["allowlist"],
+        names,
+    )
+    assert '"csv_workspace"."sales"' in display_sql
+    assert '"csv_workspace"."sales_2"' in display_sql
+    assert all(table["table_name"] not in display_sql for table in schema["tables"])
+
+
+def test_execute_workspace_sql_returns_validated_sql(
+    workspace_factory,
+):
+    create, upload, _ = workspace_factory
+    ws, _ = create()
+    dataset = upload(ws, "sales.csv", "id,amount\n1,42\n")
+
+    sql = f"SELECT id, amount FROM {_qualified(dataset)} ORDER BY amount DESC"
+    from app.workspace.schema_inspector import get_workspace_schema
+
+    schema = get_workspace_schema(ws)
+    result = execute_workspace_sql(sql, ws, schema["allowlist"])
+    assert result["generated_sql"] == validate_workspace_sql(
+        sql,
+        schema["allowlist"],
+    )

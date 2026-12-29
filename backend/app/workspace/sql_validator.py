@@ -1,4 +1,7 @@
 
+import re
+from pathlib import Path
+
 import sqlglot
 from sqlglot import exp
 
@@ -213,3 +216,135 @@ def validate_workspace_sql(
             )
 
     return parsed.sql(dialect="postgres")
+
+
+DISPLAY_SCHEMA_ALIAS = "csv_workspace"
+
+
+def friendly_table_name(filename: str, index: int = 1) -> str:
+    """Map an uploaded CSV filename to a readable SQL identifier."""
+
+    stem = Path(filename).stem.lower()
+    stem = re.sub(r"[^a-z0-9_]+", "_", stem)
+    stem = re.sub(r"_+", "_", stem).strip("_")[:58]
+
+    if not stem:
+        return f"dataset_{index}"
+
+    if stem[0].isdigit():
+        stem = f"dataset_{stem}"[:58]
+
+    validate_identifier(stem)
+    return stem
+
+
+def build_table_display_names(tables: list[dict]) -> dict[str, str]:
+    """
+    Build a deterministic internal-table -> friendly-filename mapping for
+    displaying validated workspace SQL without internal identifiers.
+    """
+
+    used: set[str] = set()
+    mapping: dict[str, str] = {}
+
+    for index, table in enumerate(tables, start=1):
+        base = friendly_table_name(table["original_filename"], index)
+        name = base
+        suffix = 2
+
+        while name in used:
+            name = f"{base[:54]}_{suffix}"
+            suffix += 1
+
+        used.add(name)
+        mapping[table["table_name"]] = name
+
+    return mapping
+
+
+def format_validated_sql_for_display(
+    sql: str,
+    allowlist: WorkspaceAllowlist,
+    table_display_names: dict[str, str],
+) -> str:
+    """
+    Rewrite internal workspace schema/table identifiers in *already validated*
+    SQL into stable, readable aliases derived from uploaded CSV filenames.
+
+    The query structure, expressions, ordering, aliases and literals are
+    preserved. This never accepts raw/unvalidated Gemini output: callers pass
+    only the validated SQL returned by ``validate_workspace_sql``.
+    """
+
+    parsed = sqlglot.parse_one(sql, read="postgres")
+
+    rename_map = {
+        table_name: display_name
+        for table_name, display_name in table_display_names.items()
+        if table_name in allowlist.tables
+    }
+    lower_rename_map = {
+        name.lower(): display_name
+        for name, display_name in rename_map.items()
+    }
+    cte_names = {
+        cte.alias_or_name.lower()
+        for cte in parsed.find_all(exp.CTE)
+    }
+
+    for table in parsed.find_all(exp.Table):
+        if table.db == allowlist.schema_name and table.name in rename_map:
+            table.set(
+                "db",
+                exp.to_identifier(DISPLAY_SCHEMA_ALIAS, quoted=True),
+            )
+            table.set(
+                "this",
+                exp.to_identifier(rename_map[table.name], quoted=True),
+            )
+
+        table_alias = table.args.get("alias")
+        if (
+            table_alias is not None
+            and table_alias.name.lower() in lower_rename_map
+        ):
+            table_alias.set(
+                "this",
+                exp.to_identifier(
+                    lower_rename_map[table_alias.name.lower()],
+                    quoted=True,
+                ),
+            )
+
+    for column in parsed.find_all(exp.Column):
+        if column.db == allowlist.schema_name:
+            column.set(
+                "db",
+                exp.to_identifier(DISPLAY_SCHEMA_ALIAS, quoted=True),
+            )
+
+        if (
+            column.table
+            and column.table.lower() in lower_rename_map
+            and column.table.lower() not in cte_names
+        ):
+            column.set(
+                "table",
+                exp.to_identifier(
+                    lower_rename_map[column.table.lower()],
+                    quoted=True,
+                ),
+            )
+
+    display_sql = parsed.sql(dialect="postgres")
+
+    # Fail closed: never return internal schema, table, or role identifiers.
+    if (
+        allowlist.schema_name in display_sql
+        or any(name in display_sql for name in rename_map)
+    ):
+        raise WorkspaceSQLValidationError(
+            "SQL display sanitization failed"
+        )
+
+    return display_sql

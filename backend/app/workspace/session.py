@@ -16,6 +16,9 @@ COOKIE_MAX_AGE = WORKSPACE_EXPIRY_HOURS * 60 * 60
 COOKIE_SECURE = (
     os.getenv("COOKIE_SECURE", "false").lower() == "true"
 )
+COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "lax").lower()
+if COOKIE_SAMESITE not in ("lax", "strict", "none"):
+    COOKIE_SAMESITE = "lax"
 
 
 def generate_session_token() -> str:
@@ -36,7 +39,18 @@ def set_workspace_cookie(response: Response, token: str) -> None:
         max_age=COOKIE_MAX_AGE,
         httponly=True,
         secure=COOKIE_SECURE,
-        samesite="lax",
+        samesite=COOKIE_SAMESITE,
+        path="/",
+    )
+
+
+def clear_workspace_cookie(response: Response) -> None:
+    """Expire the workspace cookie in the browser."""
+    response.delete_cookie(
+        key=COOKIE_NAME,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite=COOKIE_SAMESITE,
         path="/",
     )
 
